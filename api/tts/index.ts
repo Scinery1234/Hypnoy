@@ -71,8 +71,9 @@ async function speakWithElevenLabs({ text, voiceId, previousText, nextText }: Sp
     const detail = await response.text();
     console.error('ElevenLabs TTS error:', response.status, detail.slice(0, 500));
 
-    // ElevenLabs has reported an empty balance as both 401 and 402.
-    if (detail.includes('quota_exceeded')) {
+    // An empty balance is `insufficient_credits` (402), or `quota_exceeded` when
+    // the key's own credit limit is reached.
+    if (/insufficient_credits|quota_exceeded/.test(detail)) {
       throw new SpeechError(503, 'The voice service is out of credits. Please try again later.');
     }
     if (response.status === 429) {

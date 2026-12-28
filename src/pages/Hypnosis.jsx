@@ -372,6 +372,7 @@ export default function Hypnosis() {
     segments.length > 0 && activeIndex >= 0
       ? ((activeIndex + 1) / segments.length) * 100
       : status === 'finished' ? 100 : 0;
+  const musicCredit = MUSIC_TRACKS.find((t) => t.id === musicId)?.credit;
   const orbState = isPlaying ? 'orb-breathing' : 'orb-idle';
 
   return (
@@ -449,7 +450,7 @@ export default function Hypnosis() {
           {/* Voice picker */}
           <div role="group" aria-labelledby="hypno-voice-label">
             <span id="hypno-voice-label" className="hypno-label">Voice</span>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {voices.map((v) => (
                 <button
                   type="button"
@@ -473,7 +474,7 @@ export default function Hypnosis() {
           {/* Background music picker */}
           <div role="group" aria-labelledby="hypno-music-label">
             <span id="hypno-music-label" className="hypno-label">Background music (optional)</span>
-            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
               {[{ id: null, label: 'None', desc: 'Voice only' }, ...MUSIC_TRACKS].map((t) => (
                 <button
                   type="button"
@@ -487,6 +488,14 @@ export default function Hypnosis() {
                 </button>
               ))}
             </div>
+            {musicCredit && (
+              <p className="mt-2 text-xs text-indigo-200/60">
+                “{musicCredit.title}” by{' '}
+                <a href={musicCredit.source} className="underline">{musicCredit.by}</a>,{' '}
+                <a href={musicCredit.licenseUrl} className="underline">{musicCredit.license}</a>,
+                shortened to loop.
+              </p>
+            )}
           </div>
 
           <button

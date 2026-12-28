@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Generate Hypnoy's original background loops into public/music/.
+"""Build Hypnoy's background loops into public/music/.
 
-Everything here is synthesised from scratch (no samples), so the tracks carry
-no third-party licence. Needs numpy and ffmpeg:
+drift, ocean and rain are synthesised from scratch (no samples), so they carry no
+third-party licence. piano and kalimba are cut from Kevin MacLeod recordings
+under CC BY 4.0, which must be credited. Needs numpy and ffmpeg:
 
-    python3 scripts/generate-music.py
+    python3 scripts/generate-music.py            # everything
+    python3 scripts/generate-music.py ocean      # just one
 
-Every sound is built to be exactly periodic over LOOP_SECONDS: noise is shaped
-in the frequency domain, slow movement uses whole cycles per loop, and reverb is
-a circular convolution. The file holds one loop plus PAD_SECONDS of the same
-signal on each side, so the player can loop anywhere inside it without a click,
-whatever padding an MP3 decoder adds. Keep the constants in step with
+Every track is exactly periodic. For the synthesised ones, noise is shaped in the
+frequency domain, slow movement uses whole cycles per loop, and reverb is a
+circular convolution. Each file holds one loop plus PAD_SECONDS of the same signal
+on each side, so the player can loop anywhere inside it without a click, whatever
+padding an MP3 decoder adds. Keep the lengths in step with
 src/lib/backgroundMusic.js.
 """
 import pathlib
 import re
 import subprocess
+import sys
+import urllib.request
 
 import numpy as np
 
@@ -150,24 +154,33 @@ def drift(rng):
     return 0.6 * mix + 0.7 * wet
 
 
-def stillness(rng):
-    """A low drone with singing bowls, one long strike at a time."""
-    drone = pad(rng, [[33, 40, 45, 52]] * 3, partials=(1.0, 0.35, 0.12, 0.05))
-    bowls = np.zeros((2, N))
-    t = np.arange(18 * SR) / SR
-    for i, midi in enumerate((57, 64, 52, 59, 57, 64)):
-        f = hz(midi)
-        for channel, offset in zip(bowls, (0.0, 0.35)):
-            strike = np.zeros(t.size)
-            # Bowl partials are inharmonic, and each beats slowly with its twin.
-            for ratio, level, decay in ((1, 1.0, 0.22), (2.71, 0.4, 0.4), (5.15, 0.12, 0.8)):
-                for beat in (0.0, 0.55 * ratio):
-                    strike += level * np.exp(-decay * t) * np.sin(2 * np.pi * (f * ratio + beat) * t + offset)
-            strike *= np.minimum(1, t / 0.04) * np.minimum(1, (18 - t) / 2)
-            add_wrapped(channel, 3 + i * LOOP_SECONDS / 6, strike)
-    mix = 0.8 * drone / drone.std() + 0.7 * bowls / bowls.std()
-    wet = np.stack([reverb(ch, rng, 6.0, 1500) for ch in mix])
-    return 0.65 * mix + 0.6 * wet
+# Kevin MacLeod, CC BY 4.0. The app must show the credit in src/lib/backgroundMusic.js.
+RECORDINGS = {
+    "piano": ("Deep%20Relaxation", 60),
+    "kalimba": ("Kalimba%20Relaxation%20Music", 40),
+}
+RECORDING_SECONDS = 180
+CROSSFADE_SECONDS = 8
+
+
+def recording(title, start):
+    """Cut a loop from a recording, crossfading its end into its beginning."""
+    url = f"https://incompetech.com/music/royalty-free/mp3-royaltyfree/{title}.mp3"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        mp3 = response.read(15_000_000)  # some pieces run for an hour
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-ss", str(start),
+         "-t", str(RECORDING_SECONDS + CROSSFADE_SECONDS),
+         "-f", "f32le", "-ar", str(SR), "-ac", "2", "-"],
+        input=mp3, capture_output=True, check=True,
+    ).stdout
+    audio = np.frombuffer(raw, "<f4").reshape(-1, 2).T
+    length, fade = RECORDING_SECONDS * SR, CROSSFADE_SECONDS * SR
+    assert audio.shape[1] >= length + fade, "recording is shorter than the loop"
+    loop = audio[:, :length].copy()
+    angle = np.linspace(0, np.pi / 2, fade)
+    loop[:, :fade] = loop[:, :fade] * np.sin(angle) + audio[:, length:length + fade] * np.cos(angle)
+    return loop
 
 
 def encode(name, stereo):
@@ -193,5 +206,10 @@ def encode(name, stereo):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for seed, track in enumerate((drift, stillness, ocean, rain), start=1):
-        encode(track.__name__, track(np.random.default_rng(seed)))
+    wanted = set(sys.argv[1:])
+    for seed, track in enumerate((drift, ocean, rain), start=1):
+        if not wanted or track.__name__ in wanted:
+            encode(track.__name__, track(np.random.default_rng(seed)))
+    for name, source in RECORDINGS.items():
+        if not wanted or name in wanted:
+            encode(name, recording(*source))

@@ -59,6 +59,8 @@ for your Anthropic key (hidden), sets it for Production + Preview, and deploys t
 With `ELEVENLABS_API_KEY` set, the picker offers the ElevenLabs voices in
 `lib/voices.js`. Without it, the app uses the OpenAI voices (`OPENAI_API_KEY`).
 
+- **Plan:** the built-in voices come from ElevenLabs' Voice Library, which the API only
+  allows on a paid plan. A free key gets "This voice is unavailable right now".
 - **Key permissions:** the key only needs *Text to Speech* access. Set a credit limit on
   it, because `/api/tts` is public and only lightly rate limited.
 - **Choosing your own voices:** set `ELEVENLABS_VOICES` to a comma-separated list of
@@ -70,10 +72,14 @@ With `ELEVENLABS_API_KEY` set, the picker offers the ElevenLabs voices in
 
 ## Background music
 
-The loops in `public/music/` are original and synthesised by `scripts/generate-music.py`,
-with no samples or third-party recordings, so there is nothing to license or credit. To
-change them, edit the script and re-run it (needs Python with numpy, and ffmpeg). Tracks
-are listed in `src/lib/backgroundMusic.js`.
+Built into `public/music/` by `scripts/generate-music.py` (needs Python with numpy, and
+ffmpeg) and listed in `src/lib/backgroundMusic.js`.
+
+- **Piano, Kalimba** — loops cut from "Deep Relaxation" and "Kalimba Relaxation Music" by
+  Kevin MacLeod ([incompetech.com](https://incompetech.com)), licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Free for commercial use, but
+  the credit shown under the picker is required, so keep it.
+- **Drift, Ocean, Rain** — original to this project, synthesised with no samples.
 
 ## API contract
 
