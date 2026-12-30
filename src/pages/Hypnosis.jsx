@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { generateHypnosisScript } from '@/api/hypnosis';
+import { fetchVoices, requestSpeech } from '@/api/voice';
+import { createBackgroundMusic, MUSIC_TRACKS } from '@/lib/backgroundMusic';
 
 const DURATIONS = [5, 10, 20];
 const TONES = [
@@ -7,14 +9,20 @@ const TONES = [
   { value: 'authoritative', label: 'Authoritative' },
   { value: 'warm', label: 'Warm' },
 ];
-const VOICES = [
-  { value: 'nova', label: 'Nova', desc: 'Warm & clear' },
-  { value: 'shimmer', label: 'Shimmer', desc: 'Soft & soothing' },
-  { value: 'alloy', label: 'Alloy', desc: 'Neutral & calm' },
-  { value: 'echo', label: 'Echo', desc: 'Deep & smooth' },
-  { value: 'fable', label: 'Fable', desc: 'Expressive' },
-  { value: 'onyx', label: 'Onyx', desc: 'Rich & grounded' },
-];
+
+// Lines to load ahead of the one being spoken. Kept low because voice providers
+// cap simultaneous requests and charge for lines that are never heard.
+const PREFETCH_AHEAD = 2;
+
+const STOP_FADE_S = 1.5;
+const FINISH_FADE_S = 8;
+
+// 50ms of silence. Playing it inside the click lets iOS play the same element
+// again later, once the real audio has downloaded.
+const SILENCE =
+  'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACA' + 'gICA'.repeat(133);
+
+const PLAYBACK_ERROR = 'The audio stopped unexpectedly. Resume to try again.';
 
 function formatClock(ms) {
   const totalSeconds = Math.round(ms / 1000);
@@ -27,10 +35,16 @@ export default function Hypnosis() {
   const [prompt, setPrompt] = useState('');
   const [durationMinutes, setDurationMinutes] = useState(10);
   const [tone, setTone] = useState('gentle');
-  const [selectedVoice, setSelectedVoice] = useState('nova');
+  const [voices, setVoices] = useState([]);
+  const [voicesFailed, setVoicesFailed] = useState(false);
+  const [selectedVoice, setSelectedVoice] = useState(null);
+  const [musicId, setMusicId] = useState(null); // null = no music
+  const [musicVolume, setMusicVolume] = useState(0.4);
+  const [musicFailed, setMusicFailed] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [playbackError, setPlaybackError] = useState('');
   const [script, setScript] = useState(null);
 
   const [status, setStatus] = useState('idle'); // idle | loading-audio | playing | paused | finished
@@ -39,18 +53,32 @@ export default function Hypnosis() {
   // Refs for playback coordination
   const playIdRef = useRef(0);
   const indexRef = useRef(0);
-  const currentAudioRef = useRef(null);
+  const voiceElementRef = useRef(null); // one element, reused for every line
+  const currentAudioRef = useRef(null); // that element while a line is mid-way, else null
+  const currentUrlRef = useRef(null);
   const gapTimerRef = useRef(null);
   const gapRemainingRef = useRef(0);
   const gapStartedAtRef = useRef(0);
   const pausedInGapRef = useRef(false);
-  // Cache: index -> blob URL (persists across pause/resume, cleared on new script/voice)
-  const audioCacheRef = useRef({});
+  // index -> Promise<blob URL>. Holding the promise means a line that is still
+  // downloading is never requested (and paid for) twice.
+  const audioCacheRef = useRef(new Map());
   const selectedVoiceRef = useRef(selectedVoice);
+  const musicRef = useRef(null);
 
   useEffect(() => {
     selectedVoiceRef.current = selectedVoice;
   }, [selectedVoice]);
+
+  useEffect(() => {
+    fetchVoices()
+      .then((list) => {
+        setVoices(list);
+        setSelectedVoice(list[0]?.id ?? null);
+        setVoicesFailed(list.length === 0);
+      })
+      .catch(() => setVoicesFailed(true));
+  }, []);
 
   const segments = useMemo(() => {
     if (!script?.phases) return [];
@@ -68,37 +96,35 @@ export default function Hypnosis() {
     return flat;
   }, [script]);
 
-  // Clear audio cache and revoke blob URLs
+  // Drop cached lines, freeing each one unless it is being heard right now
   const clearAudioCache = useCallback(() => {
-    Object.values(audioCacheRef.current).forEach((url) => {
-      if (typeof url === 'string') URL.revokeObjectURL(url);
-    });
-    audioCacheRef.current = {};
+    for (const pending of audioCacheRef.current.values()) {
+      pending
+        .then((url) => {
+          if (url !== currentUrlRef.current) URL.revokeObjectURL(url);
+        })
+        .catch(() => {});
+    }
+    audioCacheRef.current = new Map();
   }, []);
 
-  // Clear on new script or voice change
-  useEffect(() => {
-    clearAudioCache();
-  }, [script, selectedVoice, clearAudioCache]);
+  // Clear on new script or voice change, and on unmount
+  useEffect(() => clearAudioCache, [script, selectedVoice, clearAudioCache]);
 
-  useEffect(() => {
-    return () => clearAudioCache();
-  }, [clearAudioCache]);
-
-  const fetchSegmentAudio = useCallback(async (index) => {
-    if (audioCacheRef.current[index]) return audioCacheRef.current[index];
-    const seg = segments[index];
-    if (!seg) return null;
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: seg.text, voice: selectedVoiceRef.current }),
-    });
-    if (!res.ok) throw new Error('TTS fetch failed');
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    audioCacheRef.current[index] = url;
-    return url;
+  const fetchSegmentAudio = useCallback((index) => {
+    const cache = audioCacheRef.current;
+    if (!cache.has(index)) {
+      const pending = requestSpeech({
+        text: segments[index].text,
+        voice: selectedVoiceRef.current,
+        previousText: segments[index - 1]?.text,
+        nextText: segments[index + 1]?.text,
+      }).then((blob) => URL.createObjectURL(blob));
+      // Forget failures so that resuming tries again
+      pending.catch(() => cache.delete(index));
+      cache.set(index, pending);
+    }
+    return cache.get(index);
   }, [segments]);
 
   const clearGapTimer = useCallback(() => {
@@ -108,23 +134,49 @@ export default function Hypnosis() {
     }
   }, []);
 
-  const stopPlayback = useCallback(() => {
-    playIdRef.current += 1;
+  const playMusic = useCallback((id) => {
+    setMusicFailed(false);
+    const track = MUSIC_TRACKS.find((t) => t.id === id);
+    if (track) musicRef.current?.play(track).catch(() => setMusicFailed(true));
+    else musicRef.current?.stop(STOP_FADE_S);
+  }, []);
+
+  const silenceVoice = useCallback(() => {
+    playIdRef.current += 1; // anything still loading is now stale
     clearGapTimer();
     pausedInGapRef.current = false;
     gapRemainingRef.current = 0;
     if (currentAudioRef.current) {
+      currentAudioRef.current.onended = null;
+      currentAudioRef.current.onerror = null;
       currentAudioRef.current.pause();
       currentAudioRef.current = null;
     }
+  }, [clearGapTimer]);
+
+  const stopPlayback = useCallback(() => {
+    silenceVoice();
+    musicRef.current?.stop(STOP_FADE_S);
     setStatus('idle');
+    setPlaybackError('');
     setActiveIndex(-1);
     indexRef.current = 0;
-  }, [clearGapTimer]);
+  }, [silenceVoice]);
+
+  // Hold the session at the current line, so Resume retries it. Skipping ahead
+  // instead would race through the whole script if the voice service is down.
+  const failPlayback = useCallback((message) => {
+    silenceVoice();
+    musicRef.current?.pause();
+    setStatus('paused');
+    setPlaybackError(message);
+  }, [silenceVoice]);
 
   const speakFrom = useCallback(async (i) => {
     const myPlay = playIdRef.current;
+    const isStale = () => myPlay !== playIdRef.current;
     if (i >= segments.length) {
+      musicRef.current?.stop(FINISH_FADE_S);
       setStatus('finished');
       setActiveIndex(-1);
       indexRef.current = 0;
@@ -134,28 +186,36 @@ export default function Hypnosis() {
     indexRef.current = i;
     setActiveIndex(i);
 
-    // Prefetch next 3 segments silently in background
-    for (let j = i + 1; j <= i + 3 && j < segments.length; j++) {
+    const cache = audioCacheRef.current;
+    const loading = fetchSegmentAudio(i);
+    for (let j = i + 1; j <= i + PREFETCH_AHEAD && j < segments.length; j++) {
       fetchSegmentAudio(j).catch(() => {});
     }
 
-    let url;
+    let url = null;
+    let failure = null;
     try {
-      url = await fetchSegmentAudio(i);
-    } catch {
-      if (myPlay !== playIdRef.current) return;
-      // Skip failed segment
-      speakFrom(i + 1);
+      url = await loading;
+    } catch (err) {
+      failure = err.message;
+    }
+    if (isStale()) return;
+    if (cache !== audioCacheRef.current) {
+      // The voice was changed while this line was loading
+      speakFrom(i);
+      return;
+    }
+    if (failure) {
+      failPlayback(failure);
       return;
     }
 
-    if (myPlay !== playIdRef.current) return;
-
-    const audio = new Audio(url);
+    const audio = voiceElementRef.current;
     currentAudioRef.current = audio;
+    currentUrlRef.current = url;
 
     audio.onended = () => {
-      if (myPlay !== playIdRef.current) return;
+      if (isStale()) return;
       currentAudioRef.current = null;
       const pause = segments[i].pauseAfterMs;
       if (pause > 0) {
@@ -164,7 +224,7 @@ export default function Hypnosis() {
         gapTimerRef.current = setTimeout(() => {
           gapTimerRef.current = null;
           gapRemainingRef.current = 0;
-          if (myPlay !== playIdRef.current) return;
+          if (isStale()) return;
           speakFrom(i + 1);
         }, pause);
       } else {
@@ -173,43 +233,52 @@ export default function Hypnosis() {
     };
 
     audio.onerror = () => {
-      if (myPlay !== playIdRef.current) return;
-      speakFrom(i + 1);
+      if (!isStale()) failPlayback(PLAYBACK_ERROR);
     };
 
+    audio.src = url;
     try {
       await audio.play();
-    } catch {
-      if (myPlay !== playIdRef.current) return;
-      speakFrom(i + 1);
+    } catch (err) {
+      // AbortError just means the listener paused before the line started
+      if (!isStale() && err.name !== 'AbortError') failPlayback(PLAYBACK_ERROR);
     }
-  }, [segments, fetchSegmentAudio]);
+  }, [segments, fetchSegmentAudio, failPlayback]);
 
   const handlePlay = useCallback(async () => {
     if (!segments.length) return;
     stopPlayback();
-    playIdRef.current += 1;
     const myPlay = playIdRef.current;
     setStatus('loading-audio');
+
+    // Both unlocks must happen before the first await, while the click counts
+    voiceElementRef.current ??= new Audio();
+    voiceElementRef.current.src = SILENCE;
+    voiceElementRef.current.play().catch(() => {});
+    musicRef.current ??= createBackgroundMusic();
+    musicRef.current.setVolume(musicVolume);
+    musicRef.current.unlock();
+    playMusic(musicId);
 
     // Pre-fetch first segment before showing playing state
     try {
       await fetchSegmentAudio(0);
-    } catch {
+    } catch (err) {
       if (myPlay !== playIdRef.current) return;
-      setError('Could not load audio. Check your connection and try again.');
-      setStatus('idle');
+      stopPlayback();
+      setPlaybackError(err.message);
       return;
     }
 
     if (myPlay !== playIdRef.current) return;
     setStatus('playing');
     speakFrom(0);
-  }, [segments, stopPlayback, fetchSegmentAudio, speakFrom]);
+  }, [segments, musicId, musicVolume, stopPlayback, playMusic, fetchSegmentAudio, speakFrom]);
 
   const handlePause = useCallback(() => {
     if (status !== 'playing') return;
     setStatus('paused');
+    musicRef.current?.pause();
 
     if (currentAudioRef.current && !currentAudioRef.current.paused) {
       currentAudioRef.current.pause();
@@ -219,12 +288,18 @@ export default function Hypnosis() {
       gapRemainingRef.current = Math.max(0, gapRemainingRef.current - elapsed);
       clearGapTimer();
       pausedInGapRef.current = true;
+    } else {
+      // The next line is still loading; stop it from starting by itself
+      silenceVoice();
     }
-  }, [status, clearGapTimer]);
+  }, [status, clearGapTimer, silenceVoice]);
 
   const handleResume = useCallback(() => {
     if (status !== 'paused') return;
     setStatus('playing');
+    setPlaybackError('');
+    musicRef.current?.unlock();
+    playMusic(musicId); // no-op unless the music was changed while paused
 
     if (currentAudioRef.current) {
       currentAudioRef.current.play().catch(() => speakFrom(indexRef.current));
@@ -241,14 +316,27 @@ export default function Hypnosis() {
     } else {
       speakFrom(indexRef.current);
     }
-  }, [status, speakFrom]);
+  }, [status, musicId, playMusic, speakFrom]);
+
+  const handleMusicChange = useCallback((id) => {
+    setMusicId(id);
+    // Before Begin or while paused there is nothing to hear yet
+    if (status === 'playing' || status === 'loading-audio') playMusic(id);
+  }, [status, playMusic]);
+
+  const handleMusicVolume = useCallback((e) => {
+    const value = Number(e.target.value);
+    setMusicVolume(value);
+    musicRef.current?.setVolume(value);
+  }, []);
 
   useEffect(() => {
     return () => {
-      clearGapTimer();
-      if (currentAudioRef.current) currentAudioRef.current.pause();
+      silenceVoice();
+      musicRef.current?.close();
+      musicRef.current = null;
     };
-  }, [clearGapTimer]);
+  }, [silenceVoice]);
 
   const handleGenerate = useCallback(async (e) => {
     e.preventDefault();
@@ -284,6 +372,7 @@ export default function Hypnosis() {
     segments.length > 0 && activeIndex >= 0
       ? ((activeIndex + 1) / segments.length) * 100
       : status === 'finished' ? 100 : 0;
+  const musicCredit = MUSIC_TRACKS.find((t) => t.id === musicId)?.credit;
   const orbState = isPlaying ? 'orb-breathing' : 'orb-idle';
 
   return (
@@ -359,21 +448,54 @@ export default function Hypnosis() {
           </div>
 
           {/* Voice picker */}
-          <div>
-            <label className="hypno-label">Voice</label>
-            <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-6">
-              {VOICES.map((v) => (
+          <div role="group" aria-labelledby="hypno-voice-label">
+            <span id="hypno-voice-label" className="hypno-label">Voice</span>
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {voices.map((v) => (
                 <button
                   type="button"
-                  key={v.value}
-                  onClick={() => setSelectedVoice(v.value)}
-                  className={`hypno-voice-chip ${selectedVoice === v.value ? 'is-active' : ''}`}
+                  key={v.id}
+                  onClick={() => setSelectedVoice(v.id)}
+                  aria-pressed={selectedVoice === v.id}
+                  className={`hypno-voice-chip ${selectedVoice === v.id ? 'is-active' : ''}`}
                 >
                   <span className="block font-medium">{v.label}</span>
                   <span className="block text-[0.65rem] opacity-60">{v.desc}</span>
                 </button>
               ))}
             </div>
+            {voicesFailed && (
+              <p className="mt-2 text-sm text-rose-300/90" role="alert">
+                Voices are unavailable right now. Refresh the page to try again.
+              </p>
+            )}
+          </div>
+
+          {/* Background music picker */}
+          <div role="group" aria-labelledby="hypno-music-label">
+            <span id="hypno-music-label" className="hypno-label">Background music (optional)</span>
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {[{ id: null, label: 'None', desc: 'Voice only' }, ...MUSIC_TRACKS].map((t) => (
+                <button
+                  type="button"
+                  key={t.label}
+                  onClick={() => handleMusicChange(t.id)}
+                  aria-pressed={musicId === t.id}
+                  className={`hypno-voice-chip ${musicId === t.id ? 'is-active' : ''}`}
+                >
+                  <span className="block font-medium">{t.label}</span>
+                  <span className="block text-[0.65rem] opacity-60">{t.desc}</span>
+                </button>
+              ))}
+            </div>
+            {musicCredit && (
+              <p className="mt-2 text-xs text-indigo-200/60">
+                “{musicCredit.title}” by{' '}
+                <a href={musicCredit.source} className="underline">{musicCredit.by}</a>,{' '}
+                <a href={musicCredit.licenseUrl} className="underline">{musicCredit.license}</a>,
+                shortened to loop.
+              </p>
+            )}
           </div>
 
           <button
@@ -420,7 +542,11 @@ export default function Hypnosis() {
 
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   {status === 'idle' || status === 'finished' ? (
-                    <button onClick={handlePlay} className="hypno-control is-primary">
+                    <button
+                      onClick={handlePlay}
+                      disabled={!selectedVoice}
+                      className="hypno-control is-primary disabled:opacity-40"
+                    >
                       ▶ Begin
                     </button>
                   ) : isLoadingAudio ? (
@@ -444,6 +570,32 @@ export default function Hypnosis() {
                     ■ Stop
                   </button>
                 </div>
+
+                {musicId && (
+                  <label className="mx-auto flex max-w-xs items-center gap-4">
+                    <span className="hypno-label shrink-0">Music volume</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={musicVolume}
+                      onChange={handleMusicVolume}
+                      className="w-full accent-amber-400"
+                    />
+                  </label>
+                )}
+
+                {playbackError && (
+                  <p className="text-center text-sm text-rose-300/90" role="alert">
+                    {playbackError}
+                  </p>
+                )}
+                {musicFailed && (
+                  <p className="text-center text-sm text-indigo-200/70" role="status">
+                    The background music couldn’t be loaded, so this session is voice only.
+                  </p>
+                )}
               </div>
             )}
 
